@@ -1,0 +1,36 @@
+{
+  "place": "none",
+  "title": "AI Quota",
+  "overlay": {
+    "kind": "dialog",
+    "width": 420,
+    "height": 520
+  },
+  "palette": [
+    {
+      "title": "AI Quota",
+      "command": "mod.open",
+      "args": {
+        "name": "ai-quota"
+      },
+      "words": "usage limit claude codex antigravity agy gemini subscription"
+    },
+    {
+      "title": "AI Quota as pane",
+      "command": "pane.split",
+      "args": {
+        "direction": "right",
+        "mod": "ai-quota"
+      },
+      "words": "usage limit claude codex antigravity agy gemini subscription"
+    },
+    {
+      "title": "Toggle AI Quota sidebar",
+      "command": "layout.toggle",
+      "args": {
+        "id": "quota-sidebar"
+      },
+      "words": "usage limit quota sidebar right panel"
+    }
+  ]
+}

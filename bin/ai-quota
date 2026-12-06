@@ -1,0 +1,855 @@
+#!/usr/bin/env python3
+"""ai-quota: show how much of your AI subscription quotas you have used.
+
+Reads the sign-ins that Claude Code and Codex already keep on this machine
+and asks each provider for the current usage of the subscription's rate-limit
+windows. Tokens are read for each request and never written anywhere; only
+the percentages and reset times are cached.
+
+    ai-quota            live dashboard (q quits, r refreshes)
+    ai-quota json       normalized JSON, for scripts and the Rex palette
+    ai-quota line       one-line summary
+"""
+
+import base64
+import json
+import os
+import select
+import shutil
+import re
+import signal
+import ssl
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+
+VERSION = "0.1.0"
+CACHE_DIR = os.path.join(os.environ.get("XDG_CACHE_HOME", os.path.expanduser("~/.cache")), "ai-quota")
+CACHE_FILE = os.path.join(CACHE_DIR, "usage.json")
+REFRESH_SECONDS = int(os.environ.get("AI_QUOTA_REFRESH", "300"))
+HTTP_TIMEOUT = 15
+USER_AGENT = f"ai-quota/{VERSION}"
+
+HOUR = 3600
+DAY = 24 * HOUR
+
+
+# ---------------------------------------------------------------- helpers
+
+
+def parse_time(value):
+    """ISO-8601 string or epoch seconds -> epoch seconds (float), or None."""
+    if value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    try:
+        return datetime.fromisoformat(str(value).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def tls_context():
+    """Default trust store, plus the system bundle: python.org builds on macOS ship without CA certs."""
+    ctx = ssl.create_default_context()
+    for bundle in ("/etc/ssl/cert.pem", "/etc/ssl/certs/ca-certificates.crt"):
+        if os.path.exists(bundle):
+            try:
+                ctx.load_verify_locations(bundle)
+            except (OSError, ssl.SSLError):
+                pass
+    return ctx
+
+
+_TLS = None
+
+
+def http_json(url, headers):
+    global _TLS
+    if _TLS is None:
+        _TLS = tls_context()
+    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "application/json", **headers})
+    try:
+        with urllib.request.urlopen(req, timeout=HTTP_TIMEOUT, context=_TLS) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        try:
+            body = json.loads(e.read().decode("utf-8"))
+        except Exception:
+            body = None
+        return e.code, body
+
+
+def jwt_exp(token):
+    try:
+        payload = token.split(".")[1]
+        payload += "=" * (-len(payload) % 4)
+        return json.loads(base64.urlsafe_b64decode(payload)).get("exp")
+    except Exception:
+        return None
+
+
+def limit(label, percent, resets_at=None, window=None, note=None):
+    return {
+        "label": label,
+        "percent": None if percent is None else max(0.0, float(percent)),
+        "resets_at": resets_at,
+        "window_seconds": window,
+        "note": note,
+    }
+
+
+def provider(pid, name, status="ok", plan=None, limits=None, message=None):
+    return {"id": pid, "name": name, "status": status, "plan": plan, "limits": limits or [], "message": message}
+
+
+# ---------------------------------------------------------------- Claude
+
+
+def claude_credentials():
+    """The Claude Code OAuth record: macOS keychain first, then the credentials file."""
+    if sys.platform == "darwin":
+        try:
+            out = subprocess.run(
+                ["security", "find-generic-password", "-s", "Claude Code-credentials", "-w"],
+                capture_output=True, text=True, timeout=10,
+            )
+            if out.returncode == 0 and out.stdout.strip():
+                return json.loads(out.stdout).get("claudeAiOauth")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            pass
+    path = os.path.join(os.environ.get("CLAUDE_CONFIG_DIR", os.path.expanduser("~/.claude")), ".credentials.json")
+    try:
+        with open(path) as f:
+            return json.load(f).get("claudeAiOauth")
+    except (OSError, ValueError):
+        return None
+
+
+# Plan names as Anthropic sells them (claude.com/pricing, checked 2026-12-07): Free, Pro,
+# Max (formerly Max 5x), Ultra (formerly Max 20x), Team (standard or premium seats), Enterprise.
+CLAUDE_PLANS = {"free": "Free", "pro": "Pro", "max": "Max", "team": "Team",
+                "enterprise": "Enterprise", "ultra": "Ultra"}
+
+
+def claude_plan(creds):
+    kind = (creds.get("subscriptionType") or "").lower()
+    tier = (creds.get("rateLimitTier") or "").lower()
+    plan = CLAUDE_PLANS.get(kind, kind.replace("_", " ").title() or None)
+    # Anthropic renamed Max 5x to Max and Max 20x to Ultra. Sign-ins from before the rename
+    # still say subscriptionType "max" with a 5x or 20x rate-limit tier.
+    if kind == "max" and "20x" in tier:
+        return "Ultra"
+    if kind == "team" and "premium" in tier:
+        return "Team · Premium"
+    return plan
+
+
+def claude_limit_label(item):
+    kind = item.get("kind") or ""
+    group = item.get("group") or ""
+    scope = item.get("scope") or {}
+    model = ((scope.get("model") or {}).get("display_name")) if isinstance(scope, dict) else None
+    surface = scope.get("surface") if isinstance(scope, dict) else None
+    if group == "weekly":
+        base = "Weekly"
+    elif group in ("session", "five_hour") or "five_hour" in kind or "session" in kind:
+        base = "Session (5h)"
+    else:
+        base = (group or kind or "Limit").replace("_", " ").capitalize()
+    extra = model or (surface if isinstance(surface, str) else None)
+    if extra:
+        return f"{base} · {extra}"
+    if kind.endswith("_all"):
+        return f"{base} · all models"
+    return base
+
+
+def claude_window(item):
+    group = item.get("group") or ""
+    kind = item.get("kind") or ""
+    if group == "weekly" or "seven_day" in kind or "weekly" in kind:
+        return 7 * DAY
+    if group in ("session", "five_hour") or "five_hour" in kind or "session" in kind:
+        return 5 * HOUR
+    return None
+
+
+def fetch_claude():
+    name = "Claude"
+    creds = claude_credentials()
+    if not creds or not creds.get("accessToken"):
+        return provider("claude", name, "missing", message="Not signed in to Claude Code")
+    plan = claude_plan(creds)
+    if (creds.get("expiresAt") or 0) / 1000 < time.time():
+        return provider("claude", name, "expired", plan, message="Sign-in expired: run claude once to refresh it")
+    status, body = http_json(
+        "https://api.anthropic.com/api/oauth/usage",
+        {"Authorization": f"Bearer {creds['accessToken']}", "anthropic-beta": "oauth-2025-04-20"},
+    )
+    if status == 401:
+        return provider("claude", name, "expired", plan, message="Sign-in expired: run claude once to refresh it")
+    if status == 429:
+        return provider("claude", name, "rate_limited", plan, message="Usage endpoint is rate limited; retrying later")
+    if status != 200 or not isinstance(body, dict):
+        return provider("claude", name, "error", plan, message=f"HTTP {status}")
+
+    limits = []
+    items = body.get("limits") or []
+    has_session = False
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        window = claude_window(item)
+        has_session |= window == 5 * HOUR
+        pct = item.get("percent_precise", item.get("percent"))
+        note = None if item.get("is_active", True) else "inactive"
+        limits.append(limit(claude_limit_label(item), pct, parse_time(item.get("resets_at")), window, note))
+
+    if not items:  # older response shape
+        for key, label, window in (
+            ("five_hour", "Session (5h)", 5 * HOUR),
+            ("seven_day", "Weekly · all models", 7 * DAY),
+            ("seven_day_opus", "Weekly · Opus", 7 * DAY),
+            ("seven_day_sonnet", "Weekly · Sonnet", 7 * DAY),
+        ):
+            w = body.get(key)
+            if isinstance(w, dict):
+                has_session |= key == "five_hour"
+                limits.append(limit(label, w.get("utilization"), parse_time(w.get("resets_at")), window))
+
+    # Claude plans no longer have a 5-hour limit: show one only if the API still reports it.
+    five = body.get("five_hour")
+    if not has_session and isinstance(five, dict) and five.get("utilization") is not None:
+        limits.insert(0, limit("Session (5h)", five.get("utilization"), parse_time(five.get("resets_at")), 5 * HOUR))
+
+    extra = body.get("extra_usage") or {}
+    if extra.get("is_enabled") and extra.get("utilization") is not None:
+        limits.append(limit("Extra usage", extra.get("utilization"), None, None, "monthly"))
+
+    return provider("claude", name, "ok", plan, limits)
+
+
+# ---------------------------------------------------------------- Codex
+
+
+def codex_window_label(seconds):
+    if not seconds:
+        return "Window"
+    if abs(seconds - 5 * HOUR) < HOUR:
+        return "Session (5h)"
+    if abs(seconds - 7 * DAY) < DAY:
+        return "Weekly"
+    if seconds % DAY == 0:
+        return f"{seconds // DAY}-day"
+    if seconds % HOUR == 0:
+        return f"{seconds // HOUR}h"
+    return f"{seconds // 60}m"
+
+
+def codex_window(w, label_prefix=""):
+    if not isinstance(w, dict):
+        return None
+    seconds = w.get("limit_window_seconds")
+    resets = w.get("reset_at")
+    if resets is None and w.get("reset_after_seconds") is not None:
+        resets = time.time() + float(w["reset_after_seconds"])
+    label = codex_window_label(seconds)
+    if label_prefix:
+        label = f"{label} · {label_prefix}"
+    return limit(label, w.get("used_percent"), parse_time(resets), seconds)
+
+
+# ChatGPT plans that include Codex (developers.openai.com/codex/pricing, checked 2026-12-07):
+# Free, Go, Plus, Pro (5x or 20x Plus usage), Business (formerly Team), Edu, Enterprise.
+CODEX_PLANS = {"free": "Free", "go": "Go", "plus": "Plus", "pro": "Pro", "prolite": "Pro 5x",
+               "pro_lite": "Pro 5x", "team": "Business", "business": "Business", "edu": "Edu",
+               "education": "Edu", "enterprise": "Enterprise", "k12": "Edu"}
+
+
+def codex_plan(plan_type):
+    if not isinstance(plan_type, str) or not plan_type:
+        return None
+    name = CODEX_PLANS.get(plan_type.lower(), plan_type.replace("_", " ").title())
+    return f"ChatGPT {name}"
+
+
+def fetch_codex():
+    name = "Codex"
+    home = os.environ.get("CODEX_HOME", os.path.expanduser("~/.codex"))
+    try:
+        with open(os.path.join(home, "auth.json")) as f:
+            auth = json.load(f)
+    except (OSError, ValueError):
+        return provider("codex", name, "missing", message="Not signed in to Codex")
+    tokens = auth.get("tokens") or {}
+    access = tokens.get("access_token")
+    if not access:
+        return provider("codex", name, "missing", message="Codex uses an API key, not a ChatGPT plan")
+    exp = jwt_exp(access)
+    if exp and exp < time.time():
+        return provider("codex", name, "expired", message="Sign-in expired: run codex once to refresh it")
+    headers = {"Authorization": f"Bearer {access}"}
+    if tokens.get("account_id"):
+        headers["ChatGPT-Account-Id"] = tokens["account_id"]
+    status, body = http_json("https://chatgpt.com/backend-api/wham/usage", headers)
+    if status == 401:
+        return provider("codex", name, "expired", message="Sign-in expired: run codex once to refresh it")
+    if status == 429:
+        return provider("codex", name, "rate_limited", message="Usage endpoint is rate limited; retrying later")
+    if status != 200 or not isinstance(body, dict):
+        return provider("codex", name, "error", message=f"HTTP {status}")
+
+    plan = codex_plan(body.get("plan_type"))
+    limits = []
+    rl = body.get("rate_limit") or {}
+    for key in ("primary_window", "secondary_window"):
+        item = codex_window(rl.get(key))
+        if item:
+            limits.append(item)
+    for extra in body.get("additional_rate_limits") or []:
+        if not isinstance(extra, dict):
+            continue
+        tag = extra.get("limit_name") or extra.get("metered_feature") or "extra"
+        inner = extra.get("rate_limit") or {}
+        for key in ("primary_window", "secondary_window"):
+            item = codex_window(inner.get(key), str(tag))
+            if item:
+                limits.append(item)
+    credits = body.get("credits") or {}
+    if credits.get("has_credits") and not credits.get("unlimited") and credits.get("balance") is not None:
+        limits.append(limit("Credits", None, None, None, f"balance {credits['balance']}"))
+    return provider("codex", name, "ok", plan, limits)
+
+
+# ---------------------------------------------------------------- Antigravity
+
+
+def agy_binary():
+    found = shutil.which("agy")
+    if found:
+        return found
+    fallback = os.path.expanduser("~/.local/bin/agy")
+    return fallback if os.access(fallback, os.X_OK) else None
+
+
+AGY_WINDOWS = {"5h": 5 * HOUR, "weekly": 7 * DAY, "daily": DAY}
+
+# Antigravity has no plan of its own: quota comes with a Google AI subscription
+# (antigravity.google/pricing, checked 2026-12-07): Free (individual), Google AI Pro,
+# Google AI Ultra (two sizes), or a Workspace / Gemini Enterprise license.
+AGY_PLAN_FILE = os.path.join(CACHE_DIR, "agy-plan.json")
+AGY_PLAN_TTL = 24 * HOUR
+# The banner puts the plan in brackets after the account or the model: "(Google AI Pro)".
+AGY_BANNER = re.compile(r"\(((?:Google AI|Google One|Gemini (?:Code Assist|Enterprise)|Workspace|Free)[^()\n]{0,40})\)")
+
+
+def agy_plan(agy, limits):
+    """The Google AI plan agy signed in with, as its own start-up banner shows it.
+
+    agy has no command that prints the plan, so this starts agy in a pseudo-terminal in a
+    folder it already trusts, reads the banner ("… (Google AI Pro)") and stops
+    it without typing anything: no turn runs and no quota is used. At most once a day;
+    AI_QUOTA_AGY_PLAN overrides it."""
+    override = os.environ.get("AI_QUOTA_AGY_PLAN")
+    if override:
+        return override
+    try:
+        with open(AGY_PLAN_FILE) as f:
+            cached = json.load(f)
+        if time.time() - cached.get("checked_at", 0) < AGY_PLAN_TTL:
+            return cached.get("plan") or agy_plan_guess(limits)
+    except (OSError, ValueError):
+        cached = {}
+    plan = agy_read_banner(agy)
+    if plan is None and cached.get("plan"):
+        plan = cached["plan"]  # keep yesterday's answer rather than nothing
+    try:
+        os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+        with open(AGY_PLAN_FILE, "w") as f:
+            json.dump({"plan": plan, "checked_at": time.time()}, f)
+    except OSError:
+        pass
+    return plan or agy_plan_guess(limits)
+
+
+def agy_plan_guess(limits):
+    # Paid plans have a 5-hour window under the weekly one; the free tier refreshes weekly only.
+    if any(l.get("window_seconds") == 5 * HOUR for l in limits):
+        return "Google AI (paid)"
+    return "Free" if limits else None
+
+
+def agy_trusted_folder():
+    try:
+        with open(os.path.expanduser("~/.gemini/antigravity-cli/settings.json")) as f:
+            folders = json.load(f).get("trustedWorkspaces") or []
+    except (OSError, ValueError):
+        return None
+    return next((d for d in folders if os.path.isdir(d)), None)
+
+
+def agy_read_banner(agy, timeout=20):
+    import pty
+
+    folder = agy_trusted_folder()
+    if not folder:
+        return None  # every other folder starts with a trust question
+    import fcntl
+    import struct
+    import termios
+
+    pid, fd = pty.fork()
+    if pid == 0:  # child: agy on a terminal of its own
+        try:
+            os.chdir(folder)
+            env = dict(os.environ, TERM=os.environ.get("TERM") or "xterm-256color")
+            os.execve(agy, [agy], env)
+        finally:
+            os._exit(127)
+    # A fresh pty is 0x0; full-screen programs draw nothing until it has a size.
+    fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+    seen, plan = b"", None
+    deadline = time.time() + timeout
+    try:
+        while time.time() < deadline and plan is None:
+            ready, _, _ = select.select([fd], [], [], 0.5)
+            if not ready:
+                continue
+            try:
+                chunk = os.read(fd, 4096)
+            except OSError:
+                break
+            if not chunk:
+                break
+            seen = (seen + chunk)[-65536:]
+            text = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b\][^\x07\x1b]*(\x07|\x1b\\)", "", seen.decode("utf-8", "replace"))
+            m = AGY_BANNER.search(text)
+            if m:
+                plan = m.group(1).strip()
+        if os.environ.get("AI_QUOTA_DEBUG"):
+            with open(os.path.join(CACHE_DIR, "agy-banner.txt"), "wb") as f:
+                f.write(seen)
+    finally:
+        for sig in (signal.SIGTERM, signal.SIGKILL):
+            try:
+                os.kill(pid, sig)
+            except ProcessLookupError:
+                break
+            for _ in range(20):
+                if os.waitpid(pid, os.WNOHANG) != (0, 0):
+                    break
+                time.sleep(0.1)
+            else:
+                continue
+            break
+        os.close(fd)
+    return plan
+
+
+def fetch_agy():
+    name = "Antigravity"
+    agy = agy_binary()
+    if not agy:
+        return provider("agy", name, "missing", message="Antigravity CLI (agy) is not installed")
+    try:
+        out = subprocess.run([agy, "usage", "--json"], capture_output=True, text=True, timeout=45,
+                             stdin=subprocess.DEVNULL)
+    except subprocess.TimeoutExpired:
+        return provider("agy", name, "error", message="agy usage timed out")
+    try:
+        body = json.loads(out.stdout)
+    except ValueError:
+        err = (out.stderr or out.stdout).strip().splitlines()
+        text = err[-1][:160] if err else f"exit {out.returncode}"
+        status = "expired" if any(w in text.lower() for w in ("login", "sign in", "auth")) else "error"
+        return provider("agy", name, status, message=text)
+    if body.get("status") != "SUCCESS":
+        text = str(body.get("response") or body.get("error") or body.get("status"))[:160]
+        status = "expired" if any(w in text.lower() for w in ("login", "sign in", "auth")) else "error"
+        return provider("agy", name, status, message=text)
+
+    limits = []
+    groups = ((body.get("command") or {}).get("data") or {}).get("groups") or []
+    for group in groups:
+        gname = group.get("name") or "Models"
+        gname = {"Gemini Models": "Gemini", "Claude and GPT models": "Claude/GPT"}.get(gname, gname)
+        buckets = sorted(group.get("buckets") or [], key=lambda b: AGY_WINDOWS.get(b.get("window"), 0))
+        for b in buckets:
+            window = AGY_WINDOWS.get(b.get("window"))
+            base = {"5h": "Session (5h)", "weekly": "Weekly"}.get(b.get("window"), b.get("name") or "Limit")
+            remaining = b.get("remaining_fraction")
+            pct = None if remaining is None else (1 - float(remaining)) * 100
+            resets = parse_time(b.get("reset_time"))
+            note = None
+            if resets is not None and resets < 86400:  # 1970-01-01: the window hasn't started
+                resets, note = None, "not started"
+            limits.append(limit(f"{base} · {gname}", pct, resets, window, note))
+    return provider("agy", name, "ok", agy_plan(agy, limits), limits)
+
+
+PROVIDERS = {"claude": fetch_claude, "codex": fetch_codex, "agy": fetch_agy}
+
+
+# ---------------------------------------------------------------- cache
+
+
+def load_cache():
+    try:
+        with open(CACHE_FILE) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def save_cache(data):
+    os.makedirs(CACHE_DIR, mode=0o700, exist_ok=True)
+    tmp = CACHE_FILE + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, CACHE_FILE)
+
+
+def enabled_providers():
+    wanted = os.environ.get("AI_QUOTA_PROVIDERS")
+    if not wanted:
+        return list(PROVIDERS)
+    return [p.strip() for p in wanted.split(",") if p.strip() in PROVIDERS]
+
+
+def compute_costs(ids):
+    """API-equivalent token cost this month and this week (see ai_quota_cost.py), or None."""
+    if os.environ.get("AI_QUOTA_COST", "1") == "0":
+        return None
+    sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
+    try:
+        import ai_quota_cost
+        return ai_quota_cost.compute(CACHE_DIR, providers=[i for i in ids if i in ai_quota_cost.SOURCES])
+    except Exception as e:
+        return {"error": str(e)[:200], "providers": {}}
+
+
+def fmt_usd(x):
+    if x is None:
+        return "—"
+    if x >= 1000:
+        return f"${x:,.0f}"
+    return f"${x:,.2f}"
+
+
+def fetch_all(previous=None):
+    """Fetch every provider. A provider that fails transiently keeps its last good limits, marked stale."""
+    prev = {p["id"]: p for p in (previous or {}).get("providers", [])}
+    from concurrent.futures import ThreadPoolExecutor
+
+    def run(pid):
+        try:
+            return PROVIDERS[pid]()
+        except Exception as e:  # network down, DNS, timeouts
+            return provider(pid, pid.capitalize(), "error", message=str(e)[:120])
+
+    ids = enabled_providers()
+    with ThreadPoolExecutor(max_workers=max(1, len(ids)) + 1) as pool:
+        cost_job = pool.submit(compute_costs, ids)
+        results = list(pool.map(run, ids))
+        costs = cost_job.result()
+    out = []
+    for pid, p in zip(ids, results):
+        p["fetched_at"] = time.time()
+        old = prev.get(pid)
+        if p["status"] in ("error", "rate_limited") and old and old.get("limits"):
+            p["limits"] = old["limits"]
+            p["plan"] = p.get("plan") or old.get("plan")
+            p["stale_since"] = old.get("stale_since") or old.get("fetched_at")
+        if costs and pid in costs["providers"]:
+            p["cost"] = costs["providers"][pid]
+        out.append(p)
+    stamp_local_times(out)
+    data = {"version": VERSION, "fetched_at": time.time(), "providers": out,
+            "cost": None if not costs else {k: costs[k] for k in ("month_start", "week_start", "pricing", "currency")},
+            "tz": time.strftime("%Z"), "utc_offset": -time.timezone if not time.localtime().tm_isdst else -time.altzone}
+    try:
+        save_cache(data)
+    except OSError:
+        pass
+    return data
+
+
+def stamp_local_times(providers):
+    """Reset times as wall-clock text in this machine's zone, made by this fresh process.
+    Long-running viewers (the Herdr mod) show these instead of formatting the time themselves,
+    so a time zone change shows up at the next refresh even if their runtime cached the old zone."""
+    for p in providers:
+        for l in p.get("limits", []):
+            if l.get("resets_at"):
+                t = time.localtime(l["resets_at"])
+                l["resets_clock"] = time.strftime("%H:%M", t)
+                l["resets_day"] = time.strftime("%a", t)
+
+
+def get_data(max_age):
+    cached = load_cache()
+    if cached and time.time() - cached.get("fetched_at", 0) < max_age:
+        return cached
+    return fetch_all(cached)
+
+
+# ---------------------------------------------------------------- formatting
+
+
+def fmt_duration(seconds):
+    if seconds is None:
+        return ""
+    seconds = max(0, int(seconds))
+    d, rem = divmod(seconds, DAY)
+    h, rem = divmod(rem, HOUR)
+    m = rem // 60
+    if d:
+        return f"{d}d {h}h"
+    if h:
+        return f"{h}h {m:02d}m"
+    return f"{m}m"
+
+
+def fmt_reset(resets_at, now=None):
+    if not resets_at:
+        return ""
+    now = now or time.time()
+    left = resets_at - now
+    if left <= 0:
+        return "resetting"
+    when = datetime.fromtimestamp(resets_at)
+    clock = when.strftime("%H:%M") if left < DAY else when.strftime("%a %H:%M")
+    return f"resets in {fmt_duration(left)} ({clock})"
+
+
+def elapsed_fraction(item, now=None):
+    """How far through its window a limit is, 0..1, or None."""
+    window, resets = item.get("window_seconds"), item.get("resets_at")
+    if not window or not resets:
+        return None
+    start = resets - window
+    return min(1.0, max(0.0, ((now or time.time()) - start) / window))
+
+
+def fmt_pct(p):
+    if p is None:
+        return "—"
+    return f"{p:.0f}%" if p >= 10 or p == int(p) else f"{p:.1f}%"
+
+
+def summary_line(data):
+    parts = []
+    for p in data.get("providers", []):
+        if p["status"] in ("ok", "error", "rate_limited") and p["limits"]:
+            vals = [f"{short_label(l['label'])} {fmt_pct(l['percent'])}" for l in p["limits"] if l["percent"] is not None and l.get("note") != "inactive"]
+            parts.append(f"{p['name']} " + " · ".join(vals))
+        else:
+            parts.append(f"{p['name']} {p['status']}")
+    costs = [p["cost"] for p in data.get("providers", []) if isinstance(p.get("cost"), dict)]
+    if costs:
+        month = sum(c.get("month") or 0 for c in costs)
+        week = sum(c.get("week") or 0 for c in costs)
+        parts.append(f"API cost {fmt_usd(month)} MTD · {fmt_usd(week)} wk")
+    return "  |  ".join(parts)
+
+
+def short_label(label):
+    return (label.replace("Weekly · all models", "7d").replace("Session (5h) · ", "5h ")
+            .replace("Session (5h)", "5h").replace("Weekly · ", "7d ").replace("Weekly", "7d"))
+
+
+# ---------------------------------------------------------------- dashboard
+
+ESC = "\x1b["
+RESET = ESC + "0m"
+BOLD = ESC + "1m"
+DIM = ESC + "2m"
+FG = {"green": ESC + "32m", "yellow": ESC + "33m", "red": ESC + "31m", "cyan": ESC + "36m", "grey": ESC + "90m"}
+
+
+def level_color(pct, pace):
+    if pct is None:
+        return FG["grey"]
+    if pct >= 90:
+        return FG["red"]
+    if pct >= 70 or (pace is not None and pct > pace * 100 + 15):
+        return FG["yellow"]
+    return FG["green"]
+
+
+def bar(pct, pace, width, color):
+    width = max(4, width)
+    filled = 0 if pct is None else round(min(100.0, pct) / 100 * width)
+    marker = None if pace is None else min(width - 1, int(pace * width))
+    cells = []
+    for i in range(width):
+        if i == marker:
+            cells.append((FG["cyan"] if i >= filled else BOLD) + "│" + RESET)
+        elif i < filled:
+            cells.append(color + "█" + RESET)
+        else:
+            cells.append(DIM + "░" + RESET)
+    return "".join(cells)
+
+
+def render(data, cols, rows, now, fetching):
+    out = []
+    title = f"{BOLD}AI subscription quota{RESET}"
+    age = now - data.get("fetched_at", now) if data else 0
+    right = "refreshing…" if fetching else (f"updated {fmt_duration(age)} ago" if age >= 60 else "updated just now")
+    out.append(f" {title}{' ' * max(1, cols - 24 - len(right) - 2)}{DIM}{right}{RESET}")
+    out.append("")
+    label_w = 26
+    pct_w = 7
+    bar_w = max(10, min(48, cols - label_w - pct_w - 4))
+    for p in (data or {}).get("providers", []):
+        plan = f" {DIM}{p['plan']}{RESET}" if p.get("plan") else ""
+        cost = p.get("cost") if isinstance(p.get("cost"), dict) else None
+        cost_txt = f"   {DIM}API cost{RESET} {fmt_usd(cost['month'])} {DIM}this month ·{RESET} {fmt_usd(cost['week'])} {DIM}this week{RESET}" if cost else ""
+        out.append(f" {BOLD}{p['name']}{RESET}{plan}{cost_txt}")
+        if cost and cost.get("missing"):
+            out.append(f"   {DIM}no price for: {', '.join(cost['missing'][:4])}{RESET}")
+        if p["status"] not in ("ok",) and p.get("message"):
+            col = FG["red"] if p["status"] == "error" else FG["yellow"]
+            out.append(f"   {col}{p['message']}{RESET}")
+        if p.get("stale_since"):
+            out.append(f"   {DIM}showing data from {fmt_duration(now - p['stale_since'])} ago{RESET}")
+        for l in p["limits"]:
+            pace = elapsed_fraction(l, now)
+            color = level_color(l["percent"], pace)
+            label = l["label"][:label_w - 1].ljust(label_w - 1)
+            pct = fmt_pct(l["percent"]).rjust(pct_w - 1)
+            if l["percent"] is None:
+                out.append(f"   {label}{DIM}{l.get('note') or ''}{RESET}")
+                continue
+            out.append(f"   {label}{bar(l['percent'], pace, bar_w, color)} {color}{pct}{RESET}")
+            detail = fmt_reset(l["resets_at"], now)
+            if l.get("note"):
+                detail = f"{l['note']}" + (f" · {detail}" if detail else "")
+            if pace is not None and l["percent"] is not None and l.get("note") not in ("inactive", "not started"):
+                diff = l["percent"] - pace * 100
+                if abs(diff) >= 5:
+                    detail += f" · {'ahead of' if diff > 0 else 'under'} pace by {abs(diff):.0f}%"
+            if detail:
+                out.append(f"   {' ' * (label_w - 1)}{DIM}{detail}{RESET}")
+        out.append("")
+    if not data:
+        out.append(f" {DIM}loading…{RESET}")
+    legend = f" {DIM}│ time elapsed in window   r refresh   q quit{RESET}"
+    while len(out) < rows - 1:
+        out.append("")
+    out = out[: rows - 1] + [legend]
+    return "\r\n".join(clip(line, cols) + RESET + ESC + "K" for line in out)
+
+
+ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]")
+
+
+def clip(line, cols):
+    """Cut a line to `cols` visible characters, keeping escape sequences intact."""
+    out, seen, i = [], 0, 0
+    while i < len(line):
+        m = ANSI.match(line, i)
+        if m:
+            out.append(m.group())
+            i = m.end()
+            continue
+        if seen >= cols:
+            i += 1
+            continue
+        out.append(line[i])
+        seen += 1
+        i += 1
+    return "".join(out)
+
+
+def dashboard():
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    saved = termios.tcgetattr(fd)
+    sys.stdout.write("\x1b[?1049h\x1b[?25l\x1b[?7l")  # alt screen, hide cursor, no autowrap
+    sys.stdout.flush()
+    stop = {"now": False}
+    signal.signal(signal.SIGTERM, lambda *_: stop.update(now=True))
+    signal.signal(signal.SIGWINCH, lambda *_: None)  # wake select for a redraw
+    try:
+        tty.setcbreak(fd)
+        data = load_cache()
+        stale = not data or time.time() - data.get("fetched_at", 0) >= REFRESH_SECONDS
+        next_fetch = time.time() if stale else data["fetched_at"] + REFRESH_SECONDS
+        if data and not stale:
+            report_status(data)
+        while not stop["now"]:
+            now = time.time()
+            cols, rows = shutil.get_terminal_size((80, 24))
+            if now >= next_fetch:
+                sys.stdout.write("\x1b[H" + render(data, cols, rows, now, True))
+                sys.stdout.flush()
+                data = fetch_all(data)
+                next_fetch = time.time() + REFRESH_SECONDS
+                report_status(data)
+                now = time.time()
+            sys.stdout.write("\x1b[H" + render(data, cols, rows, now, False) + "\x1b[J")
+            sys.stdout.flush()
+            try:
+                ready, _, _ = select.select([sys.stdin], [], [], 1.0)
+            except InterruptedError:
+                continue
+            if ready:
+                key = os.read(fd, 32).decode(errors="ignore")
+                if any(k in key for k in ("q", "Q", "\x1b", "\x03")):
+                    break
+                if "r" in key or "R" in key:
+                    next_fetch = 0
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, saved)
+        sys.stdout.write("\x1b[?7h\x1b[?25h\x1b[?1049l")
+        sys.stdout.flush()
+
+
+def report_status(data):
+    """Program Status Protocol (OSC 7501): lets Rex show the summary on the pane's tab."""
+    if not sys.stdout.isatty():
+        return
+    msg = base64.b64encode(summary_line(data)[:600].encode()).decode()
+    sys.stdout.write(f"\x1b]7501;state=idle:app=ai-quota:msg={msg}\x1b\\")
+
+
+# ---------------------------------------------------------------- main
+
+
+def main(argv):
+    args = argv[1:]
+    cmd = args[0] if args and not args[0].startswith("-") else "dashboard"
+    refresh = "--refresh" in args
+    max_age = 0 if refresh else int(os.environ.get("AI_QUOTA_MAX_AGE", "120"))
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+    if cmd in ("-V", "--version", "version"):
+        print(VERSION)
+        return 0
+    if cmd == "json":
+        print(json.dumps(get_data(max_age), indent=2 if sys.stdout.isatty() else None))
+        return 0
+    if cmd == "line":
+        print(summary_line(get_data(max_age)))
+        return 0
+    if cmd == "dashboard":
+        if not sys.stdin.isatty():
+            print(summary_line(get_data(max_age)))
+            return 0
+        dashboard()
+        return 0
+    print(f"ai-quota: unknown command {cmd!r} (try --help)", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
