@@ -92,6 +92,9 @@ The mod is in `herdr/ai-quota/`. Open it from the command palette:
 It refreshes every 5 minutes, skips refreshes while the window is hidden, and `↻` refreshes now.
 Every copy shares one result, which is kept in Herdr's shared state under `ai-quota.data`.
 
+Card titles use Herdr's own Claude Code and Antigravity icons. The OpenAI icon
+(`herdr/ai-quota/openai.svg`) is from [lobe-icons](https://github.com/lobehub/lobe-icons) (MIT).
+
 ## Rex
 
 `rex/ai-quota.lua` adds *AI Quota: Toggle Dashboard* (`cmd+shift+u`), a floating pane running the

@@ -7,13 +7,21 @@
 // Props: { sidebar: true } draws it as a sidebar (chrome background, a 46 px
 // header level with the tab bar), as in layouts/main-quota.json.
 
-import { View, div, svg } from "gpui-kit";
+import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { exec, home, theme, checking, props, openOverlay, closeOverlay, setShared, shared, window } from "herdr";
 
 const KEY = "ai-quota.data";
 const REFRESH_MS = 5 * 60 * 1000;
 const SPINNER = "mods/workspace-chrome/spinner.svg";
+// Full-color logos are drawn with image(); one-color ones are tinted with the text color.
+// Claude and Antigravity use Herdr's own program icons; OpenAI's is shipped with this mod
+// (from lobe-icons, MIT).
+const LOGOS = {
+  claude: { path: "icons/claude.svg" },
+  codex: { path: "mods/ai-quota/openai.svg", tint: true },
+  agy: { path: "icons/antigravity.svg" },
+};
 
 function bin() {
   return `${home()}/.local/bin/ai-quota`;
@@ -140,6 +148,9 @@ export default class AiQuota extends View {
     const warn = p.status !== "ok";
     return v_flex().id(`p-${p.id}`).gap(2).p(12).rounded(8).bg(t.surface).border(1).border_color(t.border)
       .child(h_flex().items_center().gap(8).pb(4)
+        .when(Boolean(LOGOS[p.id]), (el) => el.child(LOGOS[p.id].tint
+          ? svg(LOGOS[p.id].path).size(16).flex_none().text_color(t.foreground)
+          : image(LOGOS[p.id].path).w(16).h(16).flex_none()))
         .child(div().text_size(13.5).font_semibold().text_color(t.foreground).child(p.name))
         .when(Boolean(p.plan), (el) => el.child(div().px(6).py(1).rounded(4).bg(t.raised).text_size(11).text_color(t.muted).child(p.plan)))
         .child(div().flex_1())

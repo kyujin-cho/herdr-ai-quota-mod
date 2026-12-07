@@ -18,7 +18,7 @@ install_herdr() {
   dest="$herdr_home/mods/ai-quota"
   mkdir -p "$dest"
   # Copied, not linked: Herdr hot-reloads files saved inside its mods folder.
-  cp "$here/herdr/ai-quota/main.js" "$here/herdr/ai-quota/mod.json" "$dest/"
+  cp "$here/herdr/ai-quota/main.js" "$here/herdr/ai-quota/mod.json" "$here/herdr/ai-quota/"*.svg "$dest/"
   if command -v herdr-app >/dev/null 2>&1; then herdr-app check "$dest"; fi
   # The "Herdr + AI Quota" layout: Herdr's main layout with the quota as a right sidebar.
   # Added only if absent: once there it is the person's own layout.
